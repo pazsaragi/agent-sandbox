@@ -1,0 +1,84 @@
+version: "3.9"
+
+# Two networks:
+#   agent_internal  — isolated (internal: true), no direct internet egress
+#   proxy_external  — bridge with internet access, squid only
+#
+# Only the squid container spans both. Claude lives solely on agent_internal
+# and can only egress via the proxy.
+
+networks:
+  agent_internal:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+  proxy_external:
+    driver: bridge
+
+services:
+  squid:
+    build:
+      context: ./squid
+    container_name: squid_proxy
+    restart: unless-stopped
+    networks:
+      agent_internal:
+        ipv4_address: 172.28.0.2
+      proxy_external:
+    volumes:
+      - squid_logs:/var/log/squid
+    healthcheck:
+      test: ["CMD", "squidclient", "-h", "localhost", "mgr:info"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  claude:
+    build:
+      context: ./claude
+    container_name: claude_agent
+    restart: unless-stopped
+    depends_on:
+      squid:
+        condition: service_healthy
+    networks:
+      agent_internal:
+        ipv4_address: 172.28.0.3
+    # NET_ADMIN is needed only during entrypoint to install iptables rules.
+    # Claude itself runs as UID 1000 (agent) with no special caps.
+    cap_add:
+      - NET_ADMIN
+    # Prevent the container from touching the host network namespace.
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # Route all outbound HTTP/HTTPS through squid
+      - HTTP_PROXY=http://172.28.0.2:3128
+      - HTTPS_PROXY=http://172.28.0.2:3128
+      - http_proxy=http://172.28.0.2:3128
+      - https_proxy=http://172.28.0.2:3128
+      # Skip proxy for loopback only
+      - NO_PROXY=localhost,127.0.0.1
+      - no_proxy=localhost,127.0.0.1
+      # Squid IP/port exported so entrypoint can write iptables rules dynamically
+      - SQUID_IP=172.28.0.2
+      - SQUID_PORT=3128
+      # AWS Bedrock credentials — supply real values via .env or CI secrets
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN}
+      - AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}
+      # Tell the AWS SDK to resolve Bedrock through the proxy
+      - AWS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+      # Claude Code — use Bedrock backend
+      - ANTHROPIC_BEDROCK_BASE_URL=https://bedrock-runtime.${AWS_DEFAULT_REGION:-us-east-1}.amazonaws.com
+    volumes:
+      # Mount workspace read-write for the agent to operate on
+      - ./workspace:/home/agent/workspace
+    working_dir: /home/agent/workspace
+
+volumes:
+  squid_logs:
